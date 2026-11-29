@@ -15,6 +15,7 @@ import { attachInput, type Hit } from './input';
 import type { AgentInfo } from '../../../shared/types';
 import { rebaseSnapshot } from './playback';
 import { Overlay } from './render/overlay';
+import { preloadPetSprite } from './render/pet-sprites';
 import { Renderer } from './render/renderer';
 import { Sim, type VisitLight } from './sim/sim';
 import { NO_INTENT, VISITOR_ID, visitorInfo, type VisitorIntent } from './sim/visitor';
@@ -294,6 +295,9 @@ export function createWorld(canvas: HTMLCanvasElement, store: OfficeStore, o: Cr
   const onSnapshot = () => {
     const snap = store.snapshot;
     if (!snap) return;
+    for (const a of snap.agents) {
+      if (a.pet) preloadPetSprite(a.pet);
+    }
     syncActiveCustomMap(snap);
     try {
       // No timelapse, os horários do snapshot vão para o relógio do mundo (world/playback.ts).

@@ -376,9 +376,31 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
     res.writeHead(200, corsHeaders({
       'Content-Type': file.contentType,
+      'Content-Length': file.byteSize,
       'Cache-Control': 'public, max-age=604800, immutable',
     }));
     createReadStream(file.filePath).pipe(res);
+    return true;
+  }
+
+  const petPreviewMatch = /^\/api\/pets\/([^/]+)\/preview$/.exec(p);
+  if (method === 'GET' && petPreviewMatch) {
+    const id = decodeURIComponent(petPreviewMatch[1]);
+    const preview = pets.getPetPreview(id);
+    if (!preview) {
+      sendJson(res, 404, { error: 'Pet preview not found' });
+      return true;
+    }
+    res.writeHead(200, corsHeaders({
+      'Content-Type': preview.contentType,
+      'Content-Length': preview.byteSize,
+      'Cache-Control': 'public, max-age=604800, immutable',
+    }));
+    if (preview.buffer) {
+      res.end(preview.buffer);
+    } else if (preview.filePath) {
+      createReadStream(preview.filePath).pipe(res);
+    }
     return true;
   }
 
@@ -395,11 +417,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       }
       const petId = parsed.fields.petId || parsed.fields.id || sprite.filename.replace(/\.[^.]+$/, '');
       const petJson = parsed.files.petJson?.data ?? parsed.fields.petJson;
+      const previewFile = parsed.files.preview;
       const item = pets.saveUploadedPet({
         petId,
         displayName: parsed.fields.displayName || parsed.fields.name,
         petJsonRaw: petJson,
         spriteBuffer: sprite.data,
+        ...(previewFile ? { previewBuffer: previewFile.data } : {}),
       });
       sendJson(res, 200, { ok: true, pet: item });
       return true;
@@ -412,6 +436,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       name?: string;
       petJson?: unknown;
       spriteBase64?: string;
+      previewBase64?: string;
     }>(req);
     if (!body.spriteBase64 || typeof body.spriteBase64 !== 'string') {
       sendJson(res, 400, { error: 'Expected multipart/form-data or JSON with spriteBase64' });
@@ -419,11 +444,15 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
     const cleanB64 = body.spriteBase64.replace(/^data:[^;]+;base64,/, '');
     const spriteBuffer = Buffer.from(cleanB64, 'base64');
+    const previewBuffer = typeof body.previewBase64 === 'string' && body.previewBase64.trim()
+      ? Buffer.from(body.previewBase64.replace(/^data:[^;]+;base64,/, ''), 'base64')
+      : undefined;
     const item = pets.saveUploadedPet({
       petId: body.petId || body.id || '',
       displayName: body.displayName || body.name,
       petJsonRaw: typeof body.petJson === 'string' ? body.petJson : body.petJson ? JSON.stringify(body.petJson) : undefined,
       spriteBuffer,
+      ...(previewBuffer ? { previewBuffer } : {}),
     });
     sendJson(res, 200, { ok: true, pet: item });
     return true;

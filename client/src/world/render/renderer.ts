@@ -22,7 +22,7 @@ import { RoomFxRenderer } from './github-fx';
 import { Lighting } from './lighting';
 import { Particles } from './particles';
 import { carSprite, propSprite, shadowSprite } from './props';
-import { drawCodexPetFrame, warmUpPetCombatSprites, type PetCombatPose } from './pet-sprites';
+import { drawCodexPetFrame, isPetSpritePending, warmUpPetCombatSprites, type PetCombatPose } from './pet-sprites';
 import { countBadge, fallbackIcon } from './shell-sprites';
 import { decorateElevator, drawSeasonalLights, drawSeasonalWindow, seasonalCostume, seasonalFurniture } from './seasonal';
 import { makeCustomPlaceholderVis } from './custom-area-vis';
@@ -1167,6 +1167,31 @@ export class Renderer {
       head.bw = petBox.bw;
       head.bh = petBox.bh;
       head.y = petBox.headY;
+    } else if (ch.info.pet && isPetSpritePending(ch.info.pet)) {
+      const bw = 18;
+      const bh = 20;
+      const bx = Math.round(x - bw / 2);
+      const by = Math.round(y - bh);
+      const pulse = 0.35 + 0.2 * Math.sin(now / 260);
+      ctx.save();
+      ctx.globalAlpha = ch.alpha * pulse;
+      ctx.fillStyle = '#9db4d8';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 6);
+      ctx.fill();
+      ctx.globalAlpha = ch.alpha * 0.75;
+      ctx.fillStyle = '#ffffff';
+      const activeDot = Math.floor(now / 220) % 3;
+      for (let i = 0; i < 3; i++) {
+        ctx.globalAlpha = ch.alpha * (i === activeDot ? 0.95 : 0.35);
+        ctx.fillRect(bx + 4 + i * 4, by + 9, 2, 2);
+      }
+      ctx.restore();
+      head.bx = bx;
+      head.by = by;
+      head.bw = bw;
+      head.bh = bh;
+      head.y = by;
     } else {
       let sprite: Sprite | null = null;
       const req: CharacterFrameRequest = this.req;

@@ -122,12 +122,23 @@ function measureFirstFrame(img: HTMLImageElement, fw: number, fh: number, smooth
   return { box, avatarUrl };
 }
 
-function getOrLoad(spriteUrl: string, fw: number, fh: number, smoothThumb: boolean, row = 0): CachedPetEntry {
+function getOrLoad(
+  spriteUrl: string,
+  fw: number,
+  fh: number,
+  smoothThumb: boolean,
+  row = 0,
+  highPriority = false,
+): CachedPetEntry {
   const cacheKey = `${spriteUrl}|${fw}x${fh}|r${row}`;
   let entry = cache.get(cacheKey);
   if (entry) return entry;
 
   const img = new Image();
+  img.decoding = 'async';
+  if (highPriority) {
+    (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = 'high';
+  }
   entry = {
     img,
     loaded: false,
@@ -138,7 +149,10 @@ function getOrLoad(spriteUrl: string, fw: number, fh: number, smoothThumb: boole
   };
   cache.set(cacheKey, entry);
 
-  img.onload = () => {
+  let finalized = false;
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
     entry!.loaded = true;
     const measured = measureFirstFrame(img, fw, fh, smoothThumb, row);
     entry!.box = measured.box;
@@ -147,6 +161,14 @@ function getOrLoad(spriteUrl: string, fw: number, fh: number, smoothThumb: boole
       for (const cb of entry!.waiters) cb(entry!.avatarUrl);
     }
     entry!.waiters.clear();
+  };
+
+  img.onload = () => {
+    if (typeof img.decode === 'function') {
+      img.decode().then(finalize, finalize);
+    } else {
+      finalize();
+    }
   };
   img.onerror = () => {
     entry!.failed = true;
@@ -157,6 +179,44 @@ function getOrLoad(spriteUrl: string, fw: number, fh: number, smoothThumb: boole
 }
 
 /**
+ * Preloads a pet's lightweight preview (if available) and full spritesheet immediately.
+ */
+export function preloadPetSprite(pet: AgentPetInfo | undefined): void {
+  if (!pet) return;
+  if (pet.kind === 'pmd' && pet.pmd) {
+    const baseAnim = pet.pmd.idle ?? pet.pmd.walk;
+    getOrLoad(baseAnim.url, baseAnim.frameWidth, baseAnim.frameHeight, false, 0, true);
+    return;
+  }
+  const { fw, fh } = resolveSpec(pet.spec);
+  if (pet.previewUrl) {
+    getOrLoad(pet.previewUrl, fw, fh, true, 0, true);
+  }
+  getOrLoad(pet.spriteUrl, fw, fh, true, 0, !pet.previewUrl);
+}
+
+/**
+ * Returns true while a pet sprite (and its preview, if any) is still downloading/decoding.
+ */
+export function isPetSpritePending(pet: AgentPetInfo | undefined): boolean {
+  if (!pet) return false;
+  if (pet.kind === 'pmd' && pet.pmd) {
+    const baseAnim = pet.pmd.idle ?? pet.pmd.walk;
+    const baseEntry = getOrLoad(baseAnim.url, baseAnim.frameWidth, baseAnim.frameHeight, false, 0, true);
+    return !baseEntry.loaded && !baseEntry.failed;
+  }
+  const { fw, fh } = resolveSpec(pet.spec);
+  const entry = getOrLoad(pet.spriteUrl, fw, fh, true);
+  if (entry.loaded && entry.box) return false;
+  if (pet.previewUrl) {
+    const previewEntry = getOrLoad(pet.previewUrl, fw, fh, true, 0, true);
+    if (previewEntry.loaded && previewEntry.box) return false;
+    if (!previewEntry.failed) return true;
+  }
+  return !entry.failed;
+}
+
+/**
  * Loads a cropped square thumbnail URL for a Codex V2 or PMD Pokémon pet.
  */
 export function loadPetAvatarUrl(
@@ -164,6 +224,7 @@ export function loadPetAvatarUrl(
   spec: CodexV2Spec | undefined,
   onReady: (url: string) => void,
   pmd?: AgentPetInfo['pmd'],
+  previewUrl?: string,
 ): string | null {
   if (pmd) {
     const baseAnim = pmd.idle ?? pmd.walk;
@@ -173,6 +234,14 @@ export function loadPetAvatarUrl(
     return null;
   }
   const { fw, fh, states } = resolveSpec(spec);
+  if (previewUrl) {
+    const previewEntry = getOrLoad(previewUrl, fw, fh, true, 0, true);
+    if (previewEntry.avatarUrl) return previewEntry.avatarUrl;
+    if (!previewEntry.failed) {
+      previewEntry.waiters.add(onReady);
+      return null;
+    }
+  }
   const idleRow = states.idle?.row ?? 0;
   const entry = getOrLoad(spriteUrl, fw, fh, true, idleRow);
   if (entry.avatarUrl) return entry.avatarUrl;
@@ -521,7 +590,42 @@ export function drawCodexPetFrame(
 
   const { fw, fh, cols, rows, states } = resolveSpec(pet.spec);
   const entry = getOrLoad(pet.spriteUrl, fw, fh, true);
-  if (!entry.loaded || entry.failed || !entry.box) return null;
+  if (!entry.loaded || entry.failed || !entry.box) {
+    if (!entry.failed && pet.previewUrl) {
+      const previewEntry = getOrLoad(pet.previewUrl, fw, fh, true, 0, true);
+      if (previewEntry.loaded && !previewEntry.failed && previewEntry.box) {
+        const box = previewEntry.box;
+        const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, TARGET_WORLD_HEIGHT / Math.max(1, box.h)));
+        const anchorX = (box.minX + box.maxX) / 2;
+        const anchorY = box.maxY;
+        const sw = Math.min(fw, previewEntry.img.naturalWidth || fw);
+        const sh = Math.min(fh, previewEntry.img.naturalHeight || fh);
+        const dx = Math.round(x - anchorX * scale);
+        const isMoving = opts.pose === 'walk' || opts.pose === 'run' || opts.pose === 'play' || opts.pose === 'cheer';
+        const bounce = isMoving && Math.floor(Math.max(0, opts.animT) / 180) % 2 === 1 ? -1.5 : 0;
+        const drawY = Math.round(y - anchorY * scale + bounce);
+        const dw = Math.round(sw * scale);
+        const dh = Math.round(sh * scale);
+        const flipX = opts.dir === 'left' || (opts.dir !== 'right' && opts.lastHorizDir === 'left');
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        if (flipX) {
+          ctx.translate(Math.round(x * 2), 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(previewEntry.img, 0, 0, sw, sh, dx, drawY, dw, dh);
+        ctx.restore();
+
+        const bx = dx + box.minX * scale;
+        const by = drawY + box.minY * scale;
+        const bw = box.w * scale;
+        const bh = box.h * scale;
+        return { bx, by, bw, bh, headY: by };
+      }
+    }
+    return null;
+  }
 
   const actualRows = Math.min(rows, Math.floor(entry.img.naturalHeight / fh));
   const actualCols = Math.min(cols, Math.floor(entry.img.naturalWidth / fw));

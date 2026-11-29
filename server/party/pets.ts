@@ -1,7 +1,8 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AgentPetInfo, CodexV2Spec, CodexV2StateSpec } from '../../shared/types';
+import { extractPngFrame } from './png-preview';
 import type { PokemonService } from './pokemon';
 
 export const MAX_PET_SPRITE_BYTES = 10 * 1024 * 1024;
@@ -15,6 +16,11 @@ interface InternalPetRecord {
   item: PetCatalogItem;
   spritePath: string;
   contentType: 'image/webp' | 'image/png';
+  byteSize: number;
+  mtime: number;
+  previewPath?: string;
+  previewContentType?: 'image/webp' | 'image/png';
+  previewByteSize?: number;
 }
 
 const DEFAULT_STATES: Record<string, CodexV2StateSpec> = {
@@ -146,6 +152,7 @@ export class PetRegistry {
   private readonly localCodexDir: string | null;
   private readonly pokemon: PokemonService | null;
   private cache = new Map<string, InternalPetRecord>();
+  private previewCache = new Map<string, Buffer>();
 
   constructor(
     dataDir: string,
@@ -213,6 +220,8 @@ export class PetRegistry {
       const candidates = [preferred, 'spritesheet.webp', 'spritesheet.png'].filter(Boolean);
       let spritePath: string | null = null;
       let contentType: 'image/webp' | 'image/png' = 'image/webp';
+      let byteSize = 0;
+      let mtime = 1;
       let dims: { width: number; height: number } | null = null;
       for (const rel of candidates) {
         if (rel.includes('..') || rel.includes('/') || rel.includes('\\')) continue;
@@ -226,6 +235,8 @@ export class PetRegistry {
             if (!mime) continue;
             spritePath = full;
             contentType = mime;
+            byteSize = st.size;
+            mtime = Math.floor(st.mtimeMs) || 1;
             dims = readSpriteDimensions(head);
             break;
           } catch {
@@ -235,11 +246,25 @@ export class PetRegistry {
       }
       if (!spritePath) continue;
 
-      let mtime = 1;
-      try {
-        mtime = Math.floor(statSync(spritePath).mtimeMs);
-      } catch {
-        mtime = 1;
+      let previewPath: string | undefined;
+      let previewContentType: 'image/webp' | 'image/png' | undefined;
+      let previewByteSize: number | undefined;
+      for (const rel of ['preview.webp', 'preview.png']) {
+        const full = join(folder, rel);
+        if (!existsSync(full)) continue;
+        try {
+          const st = statSync(full);
+          if (!st.isFile() || st.size <= 0 || st.size > 1024 * 1024) continue;
+          const head = readFileHead(full, 32);
+          const mime = detectSpriteMime(head);
+          if (!mime) continue;
+          previewPath = full;
+          previewContentType = mime;
+          previewByteSize = st.size;
+          break;
+        } catch {
+          continue;
+        }
       }
 
       const displayName =
@@ -271,18 +296,23 @@ export class PetRegistry {
         }
       }
 
+      const hasPreview = !!previewPath || contentType === 'image/png';
       target.set(id, {
         item: {
           id,
           displayName: displayName.slice(0, 60),
           ...(description ? { description: description.slice(0, 200) } : {}),
           spriteUrl: `/api/pets/${encodeURIComponent(id)}/sprite?v=${mtime}`,
+          ...(hasPreview ? { previewUrl: `/api/pets/${encodeURIComponent(id)}/preview?v=${mtime}` } : {}),
           hasBackView,
           spec,
           source,
         },
         spritePath,
         contentType,
+        byteSize,
+        mtime,
+        ...(previewPath ? { previewPath, previewContentType, previewByteSize } : {}),
       });
     }
   }
@@ -302,8 +332,16 @@ export class PetRegistry {
     }
     const rec = this.cache.get(clean);
     if (!rec) return undefined;
-    const { id: petId, displayName, spriteUrl, hasBackView, spec } = rec.item;
-    return { id: petId, displayName, kind: 'codex-v2', spriteUrl, ...(hasBackView !== undefined ? { hasBackView } : {}), spec };
+    const { id: petId, displayName, spriteUrl, previewUrl, hasBackView, spec } = rec.item;
+    return {
+      id: petId,
+      displayName,
+      kind: 'codex-v2',
+      spriteUrl,
+      ...(previewUrl ? { previewUrl } : {}),
+      ...(hasBackView !== undefined ? { hasBackView } : {}),
+      spec,
+    };
   }
 
   getPetSource(rawId: string | null | undefined): 'builtin' | 'uploaded' | 'local' | 'pmd' | undefined {
@@ -314,12 +352,56 @@ export class PetRegistry {
     return this.cache.get(clean)?.item.source;
   }
 
-  getPetSpriteFile(id: string): { filePath: string; contentType: 'image/webp' | 'image/png' } | null {
+  getPetSpriteFile(id: string): { filePath: string; contentType: 'image/webp' | 'image/png'; byteSize: number } | null {
     const clean = sanitizePetId(id);
     if (!clean) return null;
     const rec = this.cache.get(clean);
     if (!rec) return null;
-    return { filePath: rec.spritePath, contentType: rec.contentType };
+    return { filePath: rec.spritePath, contentType: rec.contentType, byteSize: rec.byteSize };
+  }
+
+  getPetPreview(id: string): { filePath?: string; buffer?: Buffer; contentType: 'image/webp' | 'image/png'; byteSize: number } | null {
+    const clean = sanitizePetId(id);
+    if (!clean) return null;
+    const rec = this.cache.get(clean);
+    if (!rec) return null;
+    if (rec.previewPath && rec.previewContentType) {
+      return {
+        filePath: rec.previewPath,
+        contentType: rec.previewContentType,
+        byteSize: rec.previewByteSize ?? statSync(rec.previewPath).size,
+      };
+    }
+    if (rec.contentType !== 'image/png') return null;
+    const cacheKey = `${clean}:${rec.mtime}`;
+    const cached = this.previewCache.get(cacheKey);
+    if (cached) {
+      return { buffer: cached, contentType: 'image/png', byteSize: cached.length };
+    }
+    try {
+      const raw = readFileSync(rec.spritePath);
+      const spec = rec.item.spec;
+      const idleRow = spec?.states?.idle?.row ?? 0;
+      const fw = spec?.frameWidth ?? 192;
+      const fh = spec?.frameHeight ?? 208;
+      const preview = extractPngFrame(raw, 0, idleRow, fw, fh);
+      if (!preview) return null;
+      this.previewCache.set(cacheKey, preview);
+      if (rec.item.source === 'uploaded') {
+        try {
+          const outPath = join(dirname(rec.spritePath), 'preview.png');
+          writeFileSync(outPath, preview);
+          rec.previewPath = outPath;
+          rec.previewContentType = 'image/png';
+          rec.previewByteSize = preview.length;
+        } catch {
+          // Non-fatal: still served from previewCache
+        }
+      }
+      return { buffer: preview, contentType: 'image/png', byteSize: preview.length };
+    } catch {
+      return null;
+    }
   }
 
   saveUploadedPet(input: {
@@ -327,6 +409,7 @@ export class PetRegistry {
     displayName?: string;
     petJsonRaw?: string | Buffer;
     spriteBuffer: Buffer;
+    previewBuffer?: Buffer;
   }): PetCatalogItem {
     const id = sanitizePetId(input.petId);
     if (!id || id.startsWith('pmd:')) throw new Error('Invalid petId: use 1-48 chars of a-z, 0-9, -, _.');
@@ -358,6 +441,23 @@ export class PetRegistry {
     writeFileSync(join(folder, spriteFilename), input.spriteBuffer);
 
     const spec = normalizeCodexSpec(parsedMeta);
+    let savedPreview = false;
+    if (input.previewBuffer && input.previewBuffer.length > 0 && input.previewBuffer.length <= 1024 * 1024) {
+      const pMime = detectSpriteMime(input.previewBuffer);
+      if (pMime) {
+        const pExt = pMime === 'image/png' ? 'png' : 'webp';
+        writeFileSync(join(folder, `preview.${pExt}`), input.previewBuffer);
+        savedPreview = true;
+      }
+    }
+    if (!savedPreview && mime === 'image/png') {
+      const idleRow = spec.states?.idle?.row ?? 0;
+      const preview = extractPngFrame(input.spriteBuffer, 0, idleRow, spec.frameWidth, spec.frameHeight);
+      if (preview) {
+        writeFileSync(join(folder, 'preview.png'), preview);
+      }
+    }
+
     const displayName =
       (input.displayName && input.displayName.trim()) ||
       (typeof parsedMeta.displayName === 'string' && parsedMeta.displayName.trim()) ||

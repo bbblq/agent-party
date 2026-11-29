@@ -819,6 +819,7 @@ export interface AgentPetInfo {
   displayName?: string;
   kind?: 'codex-v2' | 'pmd';
   spriteUrl: string;
+  previewUrl?: string;
   hasBackView?: boolean;
   types?: PokemonType[];
   spec?: CodexV2Spec;

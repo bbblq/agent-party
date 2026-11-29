@@ -58,7 +58,7 @@ export function updateAvatar(box: HTMLElement, agent: AvatarSource, size: Avatar
     img!.src = url;
   };
   if (agent.pet?.spriteUrl) {
-    const ready = loadPetAvatarUrl(agent.pet.spriteUrl, agent.pet.spec, applyPet, agent.pet.pmd);
+    const ready = loadPetAvatarUrl(agent.pet.spriteUrl, agent.pet.spec, applyPet, agent.pet.pmd, agent.pet.previewUrl);
     if (ready) {
       applyPet(ready);
     } else {

@@ -240,7 +240,7 @@ export class CharacterEditor {
       const thumb = h('img', { class: 'ui-pet-thumb', attrs: { alt: p.displayName ?? p.id, draggable: 'false' } });
       const ready = loadPetAvatarUrl(p.spriteUrl, p.spec, (url) => {
         thumb.src = url;
-      }, p.pmd);
+      }, p.pmd, p.previewUrl);
       if (ready) thumb.src = ready;
       const card = h(
         'button',
@@ -327,6 +327,9 @@ export class CharacterEditor {
     const jsonFile = this.upJsonInput.files?.[0];
     if (jsonFile) fd.append('petJson', jsonFile);
 
+    const previewBlob = await buildUploadPreviewBlob(sprite, jsonFile).catch(() => null);
+    if (previewBlob) fd.append('preview', previewBlob, 'preview.png');
+
     this.upBtn.disabled = true;
     this.showError(null);
     const res = await this.ctx.store.uploadPet(fd);
@@ -407,5 +410,50 @@ export class CharacterEditor {
       ev.preventDefault();
       void this.save();
     }
+  }
+}
+
+async function buildUploadPreviewBlob(spriteFile: File, jsonFile?: File): Promise<Blob | null> {
+  let fw = 192;
+  let fh = 208;
+  let idleRow = 0;
+  if (jsonFile) {
+    try {
+      const parsed = JSON.parse(await jsonFile.text()) as {
+        frameWidth?: number;
+        frameHeight?: number;
+        states?: { idle?: { row?: number } };
+      };
+      if (typeof parsed.frameWidth === 'number' && parsed.frameWidth > 0) fw = Math.round(parsed.frameWidth);
+      if (typeof parsed.frameHeight === 'number' && parsed.frameHeight > 0) fh = Math.round(parsed.frameHeight);
+      if (typeof parsed.states?.idle?.row === 'number' && parsed.states.idle.row >= 0) {
+        idleRow = Math.round(parsed.states.idle.row);
+      }
+    } catch {
+      // Ignore invalid JSON; server will validate petJson
+    }
+  }
+
+  const url = URL.createObjectURL(spriteFile);
+  try {
+    const img = new Image();
+    img.decoding = 'async';
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('decode failed'));
+      img.src = url;
+    });
+    const sw = Math.min(fw, img.naturalWidth || fw);
+    const sh = Math.min(fh, img.naturalHeight || fh);
+    const sy = Math.min(idleRow * fh, Math.max(0, (img.naturalHeight || fh) - sh));
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, sy, sw, sh, 0, 0, sw, sh);
+    return await new Promise<Blob | null>((resolve) => canvas.toBlob((blob) => resolve(blob), 'image/png'));
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }
