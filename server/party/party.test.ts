@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -663,9 +665,74 @@ describe('Companion pet onboarding & industrial setup scripts', () => {
     expect(md).toContain('beforeSubmitPrompt');
     expect(md).toContain('【推荐】选一只宝可梦');
     expect(md).toContain('ask_question');
+    expect(md).toContain('--status');
+    expect(md).toContain('严禁再往全局指令/全局记忆里写入');
     expect(md).not.toContain('内置全方向');
     expect(md).not.toContain('node "~/.agent-party/report.mjs"');
     expect(md).not.toContain('pokemon-pet-factory');
+  });
+
+  it('exits report.mjs promptly even when stdin is an open non-TTY pipe', async () => {
+    const fakeHome = makeTempDir();
+    const partyDir = join(fakeHome, '.agent-party');
+    mkdirSync(partyDir, { recursive: true });
+
+    let receivedStatus = '';
+    const srv = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += String(c);
+      });
+      req.on('end', () => {
+        try {
+          receivedStatus = JSON.parse(body).status ?? '';
+        } catch {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, id: 'alice', name: 'Alice', status: receivedStatus }));
+      });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const scriptPath = join(partyDir, 'report.mjs');
+      writeFileSync(scriptPath, renderReportScript(baseUrl), 'utf8');
+      writeFileSync(
+        join(partyDir, 'config.json'),
+        JSON.stringify({ serverUrl: baseUrl, id: 'alice', name: 'Alice', agentTool: 'WorkBuddy' }),
+        'utf8',
+      );
+
+      const started = Date.now();
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const child = spawn(process.execPath, [scriptPath, 'working', '--tool', 'WorkBuddy'], {
+          env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        // Intentionally leave child.stdin open (no .end()) to simulate desktop agent bash runners.
+        const guard = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('report.mjs hung with open stdin pipe'));
+        }, 2500);
+        child.once('exit', (code) => {
+          clearTimeout(guard);
+          resolve(code);
+        });
+        child.once('error', (err) => {
+          clearTimeout(guard);
+          reject(err);
+        });
+      });
+
+      expect(exitCode).toBe(0);
+      expect(receivedStatus).toBe('working');
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
   it('prefers the most recently seen session agentTool when multiple idle sessions exist', () => {

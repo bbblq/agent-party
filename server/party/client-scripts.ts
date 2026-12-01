@@ -21,23 +21,29 @@ async function readStdinQuick() {
   if (process.stdin.isTTY) return '';
   return new Promise((resolve) => {
     let out = '';
-    const timer = setTimeout(() => resolve(out), 80);
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', finish);
+      process.stdin.off('error', finish);
+      try {
+        process.stdin.pause();
+        if (typeof process.stdin.unref === 'function') process.stdin.unref();
+      } catch {}
+      resolve(out);
+    };
+    const onData = (chunk) => {
       out += chunk;
-      if (out.length > 32768) {
-        clearTimeout(timer);
-        resolve(out);
-      }
-    });
-    process.stdin.on('end', () => {
-      clearTimeout(timer);
-      resolve(out);
-    });
-    process.stdin.on('error', () => {
-      clearTimeout(timer);
-      resolve(out);
-    });
+      if (out.length > 32768) finish();
+    };
+    const timer = setTimeout(finish, 80);
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.once('end', finish);
+    process.stdin.once('error', finish);
   });
 }
 
@@ -159,16 +165,24 @@ async function main() {
     ...(agentTool ? { agentTool } : {}),
   };
 
+  const hardKill = setTimeout(() => {
+    if (verify) {
+      console.error('❌ 同步超时，已强制退出以避免阻塞客户端');
+      process.exit(1);
+    }
+    process.exit(0);
+  }, verify ? 8000 : 4500);
+  if (typeof hardKill.unref === 'function') hardKill.unref();
+
+  const ctrl = new AbortController();
+  const timeout = setTimeout(() => ctrl.abort(), verify ? 6000 : 3000);
   try {
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), verify ? 6000 : 3000);
     const res = await fetch(serverUrl + '/api/report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(payload),
       signal: ctrl.signal,
     });
-    clearTimeout(timeout);
     const bodyText = await res.text();
     if (!res.ok) {
       if (verify) {
@@ -201,16 +215,23 @@ async function main() {
       console.error('❌ 无法连接服务器 (' + serverUrl + '): ' + (err && err.message ? err.message : String(err)));
       process.exit(1);
     }
+  } finally {
+    clearTimeout(timeout);
+    clearTimeout(hardKill);
   }
 }
 
-main().catch((err) => {
-  if (process.argv.includes('--verify') || process.argv.includes('-v')) {
-    console.error('❌ 执行异常:', err);
-    process.exit(1);
-  }
-  process.exit(0);
-});
+main()
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((err) => {
+    if (process.argv.includes('--verify') || process.argv.includes('-v')) {
+      console.error('❌ 执行异常:', err);
+      process.exit(1);
+    }
+    process.exit(0);
+  });
 `;
 }
 
@@ -538,9 +559,9 @@ async function send(cfg, sessionId, agentTool, status) {
   const serverUrl = String(cfg.serverUrl || FALLBACK_URL).replace(/\\/+$/, '');
   const id = String(cfg.id || cfg.name || '').trim();
   if (!id) return false;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 3500);
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3500);
     const res = await fetch(serverUrl + '/api/report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -557,10 +578,14 @@ async function send(cfg, sessionId, agentTool, status) {
       }),
       signal: ctrl.signal,
     });
-    clearTimeout(t);
+    if (res.body && typeof res.body.cancel === 'function') {
+      res.body.cancel().catch(() => {});
+    }
     return res.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(t);
   }
 }
 

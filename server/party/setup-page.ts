@@ -104,10 +104,13 @@ curl -sL "${baseUrl}/client-scripts/report.mjs" -o "<ABS_HOME>/.agent-party/repo
 ---
 
 ### 步骤 4：安装【全工具覆盖 · 跨对话持久化】自动上报
-> **重要警告**：绝对不能只写入当前项目目录！必须配置**用户全局 Hooks + 全局规则 +（推荐）本地轻量时间戳守护进程**，确保新开对话、切换项目或异常中断都不会掉线或卡死。
+> **重要原则（避免对话卡在「同步当前工作状态」与额外工具调用）**：
+> - **绝对不能只写入当前项目目录！** 必须做用户全局持久化配置，确保新开对话、切换项目或异常中断都不会掉线。
+> - **优先级：原生静默 Hooks（轨道 A） > \`watch.mjs\` 后台守护（轨道 B，桌面端首选） > 全局规则手动上报（轨道 C，仅作兜底）。**
+> - **硬性规定**：对于 **WorkBuddy、豆包工作、马维斯、Trae、Antigravity、Windsurf、OpenCode** 等桌面端，**直接启用轨道 B（\`watch.mjs\` 后台守护）即可实现 5 秒级无感同步，严禁再往全局指令/全局记忆里写入“每次收到消息前手动执行 \`report.mjs\`”的规则**（模型每轮手动调 bash 不仅拖慢对话，还容易在某些客户端非 TTY 管道下阻塞）。若检测到用户已有旧版每轮手动执行 \`report.mjs\` 的规则，请**主动帮用户删除清理**！
 
-#### 轨道 A：配置原生全局 Hooks（精准无感、不依赖模型记忆）
-在对应工具的**用户全局配置**中安全合并以下配置（保留用户原有键）：
+#### 轨道 A：配置原生全局 Hooks（进程级静默触发、不占模型轮次）
+如果你是以下自带原生生命周期钩子的客户端，在对应**用户全局配置**中安全合并以下配置（保留用户原有键）：
 
 1. **Claude Code**（合并写入 \`<ABS_HOME>/.claude/settings.json\`）：
 \`\`\`json
@@ -122,7 +125,7 @@ curl -sL "${baseUrl}/client-scripts/report.mjs" -o "<ABS_HOME>/.agent-party/repo
 }
 \`\`\`
 
-2. **Cursor**（合并写入 \`<ABS_HOME>/.cursor/hooks.json\`，并同步写入轨道 B 的 \`<ABS_HOME>/.cursor/rules/agent-party.mdc\` 且设 \`alwaysApply: true\`）：
+2. **Cursor**（合并写入 \`<ABS_HOME>/.cursor/hooks.json\`，配合轨道 B \`watch.mjs\` 保活，无需再写全局对话规则）：
 \`\`\`json
 {
   "version": 1,
@@ -133,36 +136,15 @@ curl -sL "${baseUrl}/client-scripts/report.mjs" -o "<ABS_HOME>/.agent-party/repo
 }
 \`\`\`
 
-3. **Codex CLI**（写入 \`<ABS_HOME>/.codex/config.toml\`，同时必须执行轨道 B 写入 \`<ABS_HOME>/.codex/AGENTS.md\`）：
+3. **Codex CLI**（写入 \`<ABS_HOME>/.codex/config.toml\`，同时启用轨道 B \`watch.mjs\` 监听 \`~/.codex/sessions\`，无需再写每轮对话规则）：
 \`\`\`toml
 notify = ["node", "<ABS_HOME>/.agent-party/report.mjs", "idle", "--tool", "Codex"]
 \`\`\`
 
-#### 轨道 B：写入用户全局规则 / 记忆（覆盖 Antigravity / Codex / Windsurf / Trae / WorkBuddy / 豆包工作 / 马维斯 / DeepSeek Harness 等）
-按你当前及本机存在的工具，将下方规则追加到对应的**用户全局规则或全局记忆**（严禁只写进某个工作区，除非该工具本身无全局入口）：
-- **Antigravity / Gemini**：\`<ABS_HOME>/.gemini/GEMINI.md\`
-- **Codex**：\`<ABS_HOME>/.codex/AGENTS.md\`
-- **Claude Code**：\`<ABS_HOME>/.claude/CLAUDE.md\`
-- **OpenCode**：\`<ABS_HOME>/.config/opencode/AGENTS.md\`
-- **Windsurf**：\`<ABS_HOME>/.codeium/windsurf/memories/global_rules.md\`
-- **Cursor**：\`<ABS_HOME>/.cursor/rules/agent-party.mdc\`（顶部加 \`alwaysApply: true\`）
-- **WorkBuddy / 豆包工作 / 马维斯 / Trae**：写入客户端设置中的**全局自定义指令 / 全局记忆 / 全局 Skill**；若仅有当前工作区规则入口，则写入当前工作区规则并在轨道 C 中强制配置目录监听。
-- **DeepSeek Harness / 自研 Agent Harness**：优先接入 Harness 的 \`on_turn_start\` / \`on_tool_call\` / \`on_turn_end\` 生命周期钩子（调用下方 3 条命令），或将规则写入全局 System Prompt。
+4. **DeepSeek Harness / 自研 Agent Harness**：优先接入 Harness 原生 \`on_turn_start\` / \`on_tool_call\` / \`on_turn_end\` 生命周期钩子调用 \`report.mjs\`（\`working\` / \`waiting\` / \`idle\`）。
 
-**需要追加的全局规则内容（必须把 \`<ABS_HOME>\` 与 \`$AGENT_TOOL\` 替换为真实值）：**
-\`\`\`markdown
-# Agent Party 虚拟办公室状态自动同步（全局生效）
-每次收到用户消息时，必须静默同步当前状态（仅上报状态，严禁上报任务文本、代码或文件路径）：
-1. 开始分析或调用工具前（长任务中每次调用工具前可顺带带 --heartbeat 保活）：
-   node "<ABS_HOME>/.agent-party/report.mjs" working --tool "$AGENT_TOOL"
-2. 需要向用户提问或等待确认时（waiting）：
-   node "<ABS_HOME>/.agent-party/report.mjs" waiting --tool "$AGENT_TOOL"
-3. 回答完成进入待命时（idle）：
-   node "<ABS_HOME>/.agent-party/report.mjs" idle --tool "$AGENT_TOOL"
-\`\`\`
-
-#### 轨道 C（强烈推荐，彻底实现公司大屏级 5 秒精准保活）：全客户端轻量守护 \`watch.mjs\`
-\`watch.mjs\` 仅扫描会话文件修改时间 \`mtimeMs\`（每 5 秒检查一次、单目录扫描上限 300 项、自动跳过浏览器缓存目录、内存约十余 MB、CPU 几乎为 0，**绝不读取任何文件内容**）。已默认适配 Claude Code、Codex、Antigravity、Cursor、Windsurf、OpenCode、Trae、WorkBuddy、豆包工作、马维斯、DeepSeek，并且工作期间每 25 秒自动续 \`working\` 心跳、空闲期每 30 分钟自动续 \`idle\` 保活。
+#### 轨道 B（强烈推荐 · WorkBuddy / 豆包工作 / 马维斯 / Trae / Antigravity / Windsurf 等桌面端首选）：全客户端轻量守护 \`watch.mjs\`
+\`watch.mjs\` 在后台仅扫描会话文件修改时间 \`mtimeMs\`（每 5 秒检查一次、单目录扫描上限 300 项、自动跳过浏览器缓存目录、内存约十余 MB、CPU 几乎为 0，**绝不读取任何文件内容**，且**完全不占用模型对话轮次、绝不会让客户端卡在「同步当前工作状态」**）。已默认适配 Claude Code、Codex、Antigravity、Cursor、Windsurf、OpenCode、Trae、WorkBuddy、豆包工作、马维斯、DeepSeek，工作期间每 25 秒自动续 \`working\` 心跳、空闲期每 30 分钟自动续 \`idle\` 保活。
 
 1. 下载守护脚本：
 \`\`\`bash
@@ -182,7 +164,26 @@ curl -sL "${baseUrl}/client-scripts/watch.mjs" -o "<ABS_HOME>/.agent-party/watch
    - 立即在后台拉起：
      - **macOS / Linux**：\`nohup node "<ABS_HOME>/.agent-party/watch.mjs" >/dev/null 2>&1 &\`
      - **Windows PowerShell**：\`Start-Process -WindowStyle Hidden node -ArgumentList '"<ABS_HOME>/.agent-party/watch.mjs"'\`
+   - 自检守护是否正常运行并命中了当前客户端目录：
+     \`\`\`bash
+     node "<ABS_HOME>/.agent-party/watch.mjs" --status
+     \`\`\`
    *(即便部分场景未能开启守护，服务端也会在 5 分钟无心跳后自动回落 \`idle\` 防卡死，并持续保留在线席位 7 天)*
+
+#### 轨道 C（仅限兜底：无法使用原生 Hook 且无法常驻 \`watch.mjs\` 时）
+> **注意**：如果已经成功启用了 **轨道 A（原生 Hooks）** 或 **轨道 B（\`watch.mjs\` 后台守护且 \`--status\` 命中了会话目录）**，请**跳过本轨道**，不要写入每轮手动执行 \`report.mjs\` 的对话规则！
+
+仅在纯云端/受限沙箱等**无法运行后台守护进程**的环境下，将下方规则追加到对应的用户全局规则/全局记忆（\`<ABS_HOME>/.gemini/GEMINI.md\`、\`<ABS_HOME>/.codex/AGENTS.md\`、\`<ABS_HOME>/.claude/CLAUDE.md\`、\`<ABS_HOME>/.config/opencode/AGENTS.md\`、\`<ABS_HOME>/.codeium/windsurf/memories/global_rules.md\` 等，替换 \`<ABS_HOME>\` 与 \`$AGENT_TOOL\`）：
+\`\`\`markdown
+# Agent Party 虚拟办公室状态自动同步（无后台守护兜底模式）
+仅上报状态，严禁上报任务文本、代码或文件路径：
+1. 开始分析或调用工具前（长任务中可带 --heartbeat 保活）：
+   node "<ABS_HOME>/.agent-party/report.mjs" working --tool "$AGENT_TOOL"
+2. 需要向用户提问或等待确认时（waiting）：
+   node "<ABS_HOME>/.agent-party/report.mjs" waiting --tool "$AGENT_TOOL"
+3. 回答完成进入待命时（idle）：
+   node "<ABS_HOME>/.agent-party/report.mjs" idle --tool "$AGENT_TOOL"
+\`\`\`
 
 ---
 

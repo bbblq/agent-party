@@ -33,6 +33,7 @@ do meio (0.**3**.0).
 
 ### Corrigido
 
+- **修复 Agent 客户端状态同步脚本 `report.mjs` 在非 TTY 管道下卡死，并优化初次接入协议 (`/setup.md`)。** 在 `report.mjs` 读取 `stdin` 后主动解除监听、`pause()`/`unref()`，将 `fetch` 与响应体读取统一纳入超时保护并在结束后显式退出，避免 WorkBuddy 等桌面端卡在「同步当前工作状态」；同时更新 `/setup.md` 接入提示词，让 WorkBuddy、豆包工作、马维斯、Trae、Antigravity、Windsurf 等桌面端默认仅启用 `watch.mjs` 后台守护并主动清理每轮手动执行 `report.mjs` 的旧规则。
 - **宝可梦决斗场「上届冠军」展示修复。** 修复每次开启新对决时重置状态导致 `prevChampion` 被清空、服务端与 `WorldSync` 未同步整点交接记录，以及远景/右下角排行榜卡片未清晰展示上届冠军的问题。
 
 ## [1.0.3] - 2026-10-16
